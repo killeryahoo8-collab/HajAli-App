@@ -1,0 +1,72 @@
+
+name: Build HajAli APK v224
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'HajAli-android-project-v223.zip'
+      - '.github/workflows/build-apk-v224.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Extract project
+        shell: bash
+        run: |
+          ZIP="HajAli-android-project-v223.zip"
+
+          if [ ! -f "$ZIP" ]; then
+            echo "Project ZIP not found!"
+            ls -lah
+            exit 1
+          fi
+
+          mkdir -p project
+          unzip -o "$ZIP" -d project
+
+      - name: Install dependencies
+        working-directory: project
+        run: npm install
+
+      - name: Add Android platform
+        working-directory: project
+        run: npx cap add android
+
+      - name: Patch Android project
+        working-directory: project
+        run: python3 scripts/patch_android.py
+
+      - name: Sync Capacitor
+        working-directory: project
+        run: npx cap sync android
+
+      - name: Build APK
+        working-directory: project
+        run: |
+          chmod +x android/gradlew
+          cd android
+          ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: HajAli-APK-v224
+          path: project/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
