@@ -1,0 +1,77 @@
+
+name: Build HajAli APK v273
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'HajAli-v273-original-unchanged.zip'
+      - '.github/workflows/build-apk-v273.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Extract original project
+        run: |
+          mkdir -p project
+          unzip -q HajAli-v273-original-unchanged.zip -d project
+
+      - name: Install npm dependencies
+        working-directory: project/hajali-android
+        run: npm install
+
+      - name: Add Android platform
+        working-directory: project/hajali-android
+        run: npx cap add android
+
+      - name: Apply Android project patch
+        working-directory: project/hajali-android
+        run: python3 scripts/patch_android.py
+
+      - name: Verify onResume fix
+        working-directory: project/hajali-android
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('android/app/src/main/java/com/hajali/friends/MainActivity.java')
+          s = p.read_text(encoding='utf-8')
+          if 'public void onResume()' not in s:
+              raise SystemExit('ERROR: public onResume() was not found')
+          if 'protected void onResume()' in s:
+              raise SystemExit('ERROR: old protected onResume() declaration remains')
+          print('OK: onResume() has public access')
+          PY
+
+      - name: Sync Capacitor
+        working-directory: project/hajali-android
+        run: npx cap sync android
+
+      - name: Build APK
+        working-directory: project/hajali-android
+        run: |
+          chmod +x android/gradlew
+          cd android
+          ./gradlew --no-daemon assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: HajAli-APK-v273
+          path: project/hajali-android/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
