@@ -1,0 +1,114 @@
+
+name: Build HajAli APK v283
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Find and extract HajAli ZIP
+        shell: bash
+        run: |
+          ZIP_FILE=$(find . -maxdepth 1 -type f -name 'HajAli-v283-*.zip' | head -n 1)
+
+          if [ -z "$ZIP_FILE" ]; then
+            echo "HajAli v283 ZIP not found!"
+            exit 1
+          fi
+
+          echo "Found: $ZIP_FILE"
+          mkdir -p project
+          unzip -q "$ZIP_FILE" -d project
+
+          if [ ! -f project/hajali-android/package.json ]; then
+            echo "Project package.json not found!"
+            find project -maxdepth 3 -type f | head -100
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK components
+        run: |
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "cmake;3.22.1" \
+            "ndk;27.2.12479018"
+
+      - name: Install Node dependencies
+        working-directory: project/hajali-android
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Prepare Android project
+        working-directory: project/hajali-android
+        run: |
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+
+      - name: Install llama.cpp
+        working-directory: project/hajali-android
+        run: |
+          mkdir -p android/app/src/main/cpp
+
+          if [ ! -d android/app/src/main/cpp/llama.cpp ]; then
+            git clone --depth 1 \
+              https://github.com/ggml-org/llama.cpp.git \
+              android/app/src/main/cpp/llama.cpp
+          fi
+
+      - name: Apply Android patches
+        working-directory: project/hajali-android
+        run: |
+          python3 scripts/patch_android.py
+
+      - name: Sync Capacitor
+        working-directory: project/hajali-android
+        run: |
+          npx cap sync android
+
+      - name: Build APK
+        working-directory: project/hajali-android/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug \
+            --no-daemon \
+            --max-workers=2
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: HajAli-v283-APK
+          path: project/hajali-android/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
