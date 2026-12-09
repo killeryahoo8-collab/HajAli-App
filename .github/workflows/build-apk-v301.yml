@@ -1,0 +1,174 @@
+name: Build HajAli Android APK v301
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Find and extract the uploaded v301 ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_FILE="$(find . -maxdepth 1 -type f -name 'HajAli-v301-Persistent-Model-Profile*.zip' -print | sort | head -n 1)"
+          if [ -z "$ZIP_FILE" ]; then
+            echo "ERROR: HajAli v301 ZIP was not found in the repository root."
+            echo "Expected filename: HajAli-v301-Persistent-Model-Profile*.zip"
+            exit 1
+          fi
+          echo "Using project archive: $ZIP_FILE"
+          unzip -t "$ZIP_FILE"
+          mkdir -p project
+          unzip -q "$ZIP_FILE" -d project
+          test -f project/hajali-android/package.json
+          test -f project/hajali-android/capacitor.config.json
+          test -f project/hajali-android/scripts/patch_android.py
+          test -f project/hajali-android/android-overlay/cpp/CMakeLists.txt
+          test -f project/hajali-android/android-overlay/cpp/hajali_llm.cpp
+          test -f project/hajali-android/android-overlay/java/HajAliLLM.java
+          echo "PROJECT_DIR=project/hajali-android" >> "$GITHUB_ENV"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK, CMake and NDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="$ANDROID_HOME"
+          if [ -z "$SDK_ROOT" ]; then
+            SDK_ROOT="$ANDROID_SDK_ROOT"
+          fi
+          if [ -z "$SDK_ROOT" ]; then
+            echo "ERROR: Android SDK root was not configured."
+            exit 1
+          fi
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager was not found under $SDK_ROOT/cmdline-tools."
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "cmake;3.22.1" \
+            "ndk;27.2.12479018"
+
+      - name: Install Capacitor dependencies
+        working-directory: project/hajali-android
+        run: npm install --no-audit --no-fund
+
+      - name: Run JavaScript regression tests and source checks
+        working-directory: project/hajali-android
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! find test -maxdepth 1 -type f -name '*.js' -print -quit | grep -q .; then
+            echo "ERROR: No JavaScript regression tests were found."
+            exit 1
+          fi
+          while IFS= read -r f; do
+            echo "Running $f"
+            node "$f"
+          done < <(find test -maxdepth 1 -type f -name '*.js' | sort)
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          source = Path('www/index.html').read_text(encoding='utf-8')
+          scripts = re.findall(r'<script(?:\s[^>]*)?>([\s\S]*?)</script>', source, re.I)
+          Path('/tmp/hajali-v301-inline-check.js').write_text('\n;\n'.join(scripts), encoding='utf-8')
+          print(f'Extracted {len(scripts)} inline script block(s) for syntax validation.')
+          PY
+          node --check /tmp/hajali-v301-inline-check.js
+          python3 -m py_compile scripts/patch_android.py
+
+      - name: Download offline Persian and English OCR assets
+        working-directory: project/hajali-android
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p www/ocr/core www/ocr/lang
+          curl -fL --retry 3 https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js -o www/ocr/tesseract.min.js
+          curl -fL --retry 3 https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/worker.min.js -o www/ocr/worker.min.js
+          for f in \
+            tesseract-core.wasm.js \
+            tesseract-core-simd.wasm.js \
+            tesseract-core-lstm.wasm.js \
+            tesseract-core-simd-lstm.wasm.js \
+            tesseract-core.wasm \
+            tesseract-core-simd.wasm \
+            tesseract-core-lstm.wasm \
+            tesseract-core-simd-lstm.wasm; do
+            curl -fL --retry 3 "https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.0/$f" -o "www/ocr/core/$f"
+          done
+          curl -fL --retry 3 https://cdn.jsdelivr.net/npm/@tesseract.js-data/fas@1.0.0/4.0.0_best_int/fas.traineddata.gz -o www/ocr/lang/fas.traineddata.gz
+          curl -fL --retry 3 https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng@1.0.0/4.0.0_best_int/eng.traineddata.gz -o www/ocr/lang/eng.traineddata.gz
+          curl -fL --retry 3 https://www.apache.org/licenses/LICENSE-2.0.txt -o www/ocr/LICENSE-APACHE-2.0.txt
+          test -s www/ocr/tesseract.min.js
+          test -s www/ocr/worker.min.js
+          test -s www/ocr/core/tesseract-core-simd-lstm.wasm.js
+          test -s www/ocr/core/tesseract-core-simd-lstm.wasm
+          test -s www/ocr/lang/fas.traineddata.gz
+          test -s www/ocr/lang/eng.traineddata.gz
+
+      - name: Generate Android project and prepare llama.cpp native source
+        working-directory: project/hajali-android
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx cap add android
+          # The parent directory must exist before cloning into the nested path.
+          mkdir -p android/app/src/main/cpp
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git android/app/src/main/cpp/llama.cpp
+          test -f android/app/src/main/cpp/llama.cpp/CMakeLists.txt
+          test -f android/app/src/main/cpp/llama.cpp/LICENSE
+          mkdir -p android/app/src/main/assets/licenses
+          cp android/app/src/main/cpp/llama.cpp/LICENSE android/app/src/main/assets/licenses/LLAMA-CPP-LICENSE.txt
+          python3 scripts/patch_android.py
+          test -f android/app/src/main/cpp/CMakeLists.txt
+          test -f android/app/src/main/cpp/hajali_llm.cpp
+          test -f android/app/src/main/java/com/hajali/friends/HajAliLLM.java
+          npx cap sync android
+
+      - name: Build Android debug APK
+        working-directory: project/hajali-android/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f gradlew
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --max-workers=2
+          test -s app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HajAli-v301-APK
+          path: project/hajali-android/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
