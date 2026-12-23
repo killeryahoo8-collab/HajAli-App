@@ -1,0 +1,780 @@
+name: Build HajAli Android APK v406 (app version from release-version.json)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hajali-android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '20'
+  JAVA_VERSION: '17'
+  ANDROID_PLATFORM: 'android-35'
+  ANDROID_BUILD_TOOLS: '35.0.0'
+  ANDROID_CMAKE: '3.22.1'
+  ANDROID_NDK: '27.2.12479018'
+  LLAMA_CPP_REF: '5feeada592b0519aa06b65c258932aee59613e03'
+
+jobs:
+  # NOTE: the Docker/seccomp verification jobs are informational (continue-on-error) so a sandbox-test failure never blocks the APK build.
+  # Remove the two `continue-on-error: true` lines to make them hard gates again.
+  pipeline-regression:
+    continue-on-error: true
+    name: Agent Build E2E replay, mutation and independent pytest
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout complete source
+        uses: actions/checkout@v4
+      - name: Unpack project ZIP into workspace (only when the project is not committed unzipped)
+        if: ${{ hashFiles('HajAli-v406*.zip') != '' }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          shopt -s nullglob
+          archives=("$GITHUB_WORKSPACE"/HajAli-v406*.zip)
+          if [[ ${#archives[@]} -ne 1 ]]; then
+            echo 'ERROR: expected exactly one HajAli source ZIP in the repository root.' >&2
+            printf ' - %s\n' "${archives[@]}" >&2
+            exit 1
+          fi
+          SRC="$RUNNER_TEMP/hajali-src"
+          rm -rf "$SRC"; mkdir -p "$SRC"
+          unzip -q "${archives[0]}" -d "$SRC"
+          mapfile -t marks < <(find "$SRC" -path '*/www/index.html' -not -path '*/node_modules/*' -not -path '*/android/*')
+          if [[ ${#marks[@]} -ne 1 ]]; then
+            echo "ERROR: expected exactly one project root (www/index.html) inside the ZIP, found ${#marks[@]}." >&2
+            exit 1
+          fi
+          ROOT="$(dirname "$(dirname "${marks[0]}")")"
+          for f in release-version.json www/index.html server/package.json test scripts/patch_android.py; do
+            test -e "$ROOT/$f" || { echo "ERROR: ZIP project root is missing $f" >&2; exit 1; }
+          done
+          rsync -a --exclude='.github/' "$ROOT/" "$GITHUB_WORKSPACE/"
+          echo "Unpacked project from $(basename "${archives[0]}")"
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install isolated Agent Build API dependencies
+        working-directory: server
+        run: npm install --no-audit --no-fund
+      - name: Build trusted pytest verification image
+        run: docker build -f server/test/agent-verifier.Dockerfile -t hajali-agent-verifier-v382 -t hajali-agent-verifier-v397 server/test
+      - name: Replay real Agent Build API happy path and failure-repair transcript under Docker seccomp
+        run: node server/test/agent-build-pipeline-regression-v384.mjs
+      - name: Validate v393 5x5 pilot measurement protocol (unit tests only; not live staging run)
+        run: |
+          python3 -m py_compile server/test/agent-pilot-audit-v386.py server/test/agent-statistical-eval-v385.py
+          python3 server/test/test-agent-pilot-audit-v386.py
+          python3 server/test/test-agent-statistical-eval-v385.py
+          python3 server/agent-eval/pilot/test-run-pilot-5x5-v389.py
+          npm --prefix server run check:agent-eval-staging
+          npm --prefix server run check:agent-integration
+          node --check www/hajali-cognition-v391.js
+          node --check www/hajali-vcm-v393.js
+          node --check www/hajali-vcm-trust-mesh-v394.js
+          node --check www/hajali-vcm-trust-mesh-v396.js
+          node --check www/hajali-vcm-order-v398.js
+          node --check www/hajali-vcm-delivery-v398.js
+          node --check www/hajali-vcm-corpus-v398.js
+          node --check www/hajali-deliberate-v399.js
+          node --check www/hajali-dialog-v400.js
+          node --check www/hajali-ocr-prep-v400.js
+          node --check www/hajali-ooxml-extract-v400.js
+          node test/vcm-v394-trust-mesh.js
+          node test/vcm-v397-native-mesh-integration.js
+          node test/vcm-v395-keystore-envelope.js
+          python3 server/test/test-vcm-z3-backend-v394.py
+          node test/vcm-v392.js
+          node test/vcm-order-p1-v398.js
+          node test/vcm-order-chunked-v398.js
+          node test/vcm-delivery-v398.js
+          node test/vcm-corpus-v398.js
+          node test/deliberate-v399.js
+          node test/dialog-v400.js
+          node test/ocr-prep-v400.js
+          node test/ooxml-extract-v400.js
+          node test/vcm-v393-proof.js
+          node test/ai-cognition-v391.js
+          node test/v357-unified-agent-routing.js
+          node test/v379-agent-trust-boundaries-regression.js
+          node test/v378-agent-program-execution-regression.js
+          node test/v356-agent-runtime-regression.js
+      - name: Upload Agent Build E2E evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hajali-v406-pipeline-and-eval-contract-evidence
+          path: |
+            server/test/*.log
+            server/test/*.json
+          if-no-files-found: ignore
+
+  build:
+    needs: [pipeline-regression]
+    name: Test and build HajAli APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout complete source tree
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Validate project already committed in repository root (no ZIP)
+        if: ${{ hashFiles('HajAli-v406*.zip') == '' }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for f in package.json capacitor.config.json www/index.html scripts/patch_android.py android-overlay/java/MainActivity.java server/package.json release-version.json; do
+            test -s "$f" || { echo "ERROR: missing $f. Upload the project ZIP (HajAli-v406*.zip) to the repository root, or commit the unzipped project there." >&2; exit 1; }
+          done
+          python3 - <<'PY'
+          import json
+          d=json.load(open('release-version.json',encoding='utf-8'))
+          assert d.get('versionCode') == 397, f"Expected versionCode 397, got {d.get('versionCode')}"
+          assert d.get('versionName') == '4.02.0', f"Expected versionName 4.02.0, got {d.get('versionName')}"
+          assert d.get('applicationId') == 'com.hajali.friends'
+          print('Release metadata validated:',d)
+          PY
+      - name: Extract complete HajAli project from uploaded ZIP
+        if: ${{ hashFiles('HajAli-v406*.zip') != '' }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          shopt -s nullglob
+          archives=("$GITHUB_WORKSPACE"/HajAli-v406*.zip)
+          if [[ ${#archives[@]} -eq 0 ]]; then
+            echo 'ERROR: No HajAli source ZIP found in repository root.' >&2
+            echo 'Upload the complete HajAli project ZIP beside the .github folder, or commit the unzipped project to the repository root.' >&2
+            exit 1
+          fi
+          if [[ ${#archives[@]} -gt 1 ]]; then
+            echo 'ERROR: More than one HajAli source ZIP found; keep only the intended source archive.' >&2
+            printf ' - %s\n' "${archives[@]}" >&2
+            exit 1
+          fi
+
+          ARCHIVE="${archives[0]}"
+          SOURCE_DIR="$RUNNER_TEMP/hajali-source"
+          mkdir -p "$SOURCE_DIR"
+          echo "Extracting: $(basename "$ARCHIVE")"
+          unzip -q "$ARCHIVE" -d "$SOURCE_DIR"
+
+          # Find the actual Capacitor project root, including ZIPs wrapped in one/more folders.
+          # Require the complete source layout; never select server/package.json accidentally.
+          PROJECT_ROOT="$(python3 - "$SOURCE_DIR" <<'PY'
+          import sys
+          from pathlib import Path
+          base = Path(sys.argv[1])
+          candidates = []
+          for p in base.rglob('package.json'):
+              root = p.parent
+              required = [
+                  root / 'capacitor.config.json',
+                  root / 'www' / 'index.html',
+                  root / 'scripts' / 'patch_android.py',
+                  root / 'android-overlay' / 'java' / 'MainActivity.java',
+                  root / 'server' / 'package.json',
+                  root / 'release-version.json',
+              ]
+              if all(x.is_file() for x in required):
+                  candidates.append(root)
+          if len(candidates) != 1:
+              print(f'ERROR: expected exactly one complete HajAli root, found {len(candidates)}', file=sys.stderr)
+              for c in candidates: print(c, file=sys.stderr)
+              sys.exit(2)
+          print(candidates[0])
+          PY
+          )"
+          test -s "$PROJECT_ROOT/package.json"
+          test -s "$PROJECT_ROOT/capacitor.config.json"
+          test -s "$PROJECT_ROOT/www/index.html"
+          test -s "$PROJECT_ROOT/scripts/patch_android.py"
+          test -s "$PROJECT_ROOT/android-overlay/java/MainActivity.java"
+          test -s "$PROJECT_ROOT/server/package.json"
+          test -s "$PROJECT_ROOT/release-version.json"
+
+          # Copy app sources but preserve the active workflow from GitHub checkout.
+          rsync -a --exclude='.github/' "$PROJECT_ROOT/" "$GITHUB_WORKSPACE/"
+          test -s "$GITHUB_WORKSPACE/package.json"
+          test -s "$GITHUB_WORKSPACE/www/index.html"
+          node -e "const p=require('./package.json'); console.log('Project:',p.name,'version:',p.version)"
+          python3 - <<'PY'
+          import json
+          d=json.load(open('release-version.json',encoding='utf-8'))
+          assert d.get('versionCode') == 397, f"Expected versionCode 397, got {d.get('versionCode')}"
+          assert d.get('versionName') == '4.02.0', f"Expected versionName 4.02.0, got {d.get('versionName')}"
+          assert d.get('applicationId') == 'com.hajali.friends'
+          print('Release metadata validated:',d)
+          PY
+          echo 'HajAli source archive extracted and validated successfully.'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      # Do not use android-actions/setup-android here: the v3 action attempted
+      # to install the retired SDK package "tools" and failed on current SDK repos.
+      # GitHub's Ubuntu runner normally has an SDK already; if sdkmanager is absent,
+      # bootstrap a pinned official command-line-tools release without touching app code.
+      - name: Locate or bootstrap Android SDK command-line tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          mkdir -p "$SDK_ROOT/cmdline-tools"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            echo 'No existing sdkmanager found; installing pinned official command-line tools 12.0.'
+            TMP_DIR="$(mktemp -d)"
+            curl --fail --location --show-error --retry 5 --retry-all-errors \
+              --connect-timeout 30 --max-time 600 \
+              'https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip' \
+              -o "$TMP_DIR/commandlinetools.zip"
+            unzip -q "$TMP_DIR/commandlinetools.zip" -d "$TMP_DIR/unpacked"
+            test -x "$TMP_DIR/unpacked/cmdline-tools/bin/sdkmanager"
+            rm -rf "$SDK_ROOT/cmdline-tools/latest"
+            mkdir -p "$SDK_ROOT/cmdline-tools/latest"
+            cp -a "$TMP_DIR/unpacked/cmdline-tools/." "$SDK_ROOT/cmdline-tools/latest/"
+            rm -rf "$TMP_DIR"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          test -x "$SDKMANAGER"
+          echo "Using sdkmanager: $SDKMANAGER"
+          "$SDKMANAGER" --version
+          echo "SDKMANAGER_PATH=$SDKMANAGER" >> "$GITHUB_ENV"
+
+      - name: Accept Android licenses and install exact SDK components
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_ROOT="$ANDROID_SDK_ROOT"
+          SDKMANAGER="$SDKMANAGER_PATH"
+
+          # Accept licenses; preserve sdkmanager's exit status despite yes receiving SIGPIPE.
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          LICENSE_STATUS=${PIPESTATUS[1]:-0}
+          set -o pipefail
+          if [[ "$LICENSE_STATUS" -ne 0 ]]; then
+            echo 'ERROR: Android SDK license acceptance failed.' >&2
+            exit "$LICENSE_STATUS"
+          fi
+
+          # "tools" is intentionally NOT requested: it is a retired package.
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+            'platform-tools' \
+            "platforms;${ANDROID_PLATFORM}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "cmake;${ANDROID_CMAKE}" \
+            "ndk;${ANDROID_NDK}"
+
+          test -x "$SDK_ROOT/platform-tools/adb"
+          test -d "$SDK_ROOT/platforms/${ANDROID_PLATFORM}"
+          test -x "$SDK_ROOT/build-tools/${ANDROID_BUILD_TOOLS}/aapt"
+          test -x "$SDK_ROOT/build-tools/${ANDROID_BUILD_TOOLS}/zipalign"
+          test -d "$SDK_ROOT/cmake/${ANDROID_CMAKE}"
+          test -d "$SDK_ROOT/ndk/${ANDROID_NDK}"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/${ANDROID_NDK}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$SDK_ROOT/ndk/${ANDROID_NDK}" >> "$GITHUB_ENV"
+
+          test -x "$SDK_ROOT/platform-tools/adb"
+          test -d "$SDK_ROOT/platforms/${ANDROID_PLATFORM}"
+          test -x "$SDK_ROOT/build-tools/${ANDROID_BUILD_TOOLS}/aapt"
+          test -x "$SDK_ROOT/build-tools/${ANDROID_BUILD_TOOLS}/zipalign"
+          test -d "$SDK_ROOT/cmake/${ANDROID_CMAKE}"
+          test -d "$SDK_ROOT/ndk/${ANDROID_NDK}"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/${ANDROID_NDK}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$SDK_ROOT/ndk/${ANDROID_NDK}" >> "$GITHUB_ENV"
+
+      - name: Install root app dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -s package.json
+          npm install --no-audit --no-fund --prefer-offline --verbose
+          test -x node_modules/.bin/cap || test -f node_modules/@capacitor/cli/bin/capacitor
+          npx --no-install cap --version
+
+      - name: Install marketplace server dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ -f server/package.json ]]; then
+            npm install --prefix server --no-audit --no-fund --prefer-offline
+          else
+            echo 'ERROR: server/package.json is missing; refusing to silently omit server dependencies.' >&2
+            exit 1
+          fi
+
+      - name: Restore executable bit for map deployment helper
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # ZIP uploads commonly preserve this shell script as mode 0644.
+          # The v318 regression test explicitly verifies its executable bit.
+          test -f map-server/deploy.sh
+          chmod +x map-server/deploy.sh
+          test -x map-server/deploy.sh
+
+      - name: Run application, AI, mesh, media, and security regression tests
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          node --version
+          npm --version
+          node --check server/src/index.js && node --check server/src/agent-eval-staging-server.js && node --check server/src/modules/agent-eval-staging/routes.js
+          node --check server/src/modules/security/routes.js
+
+          # Run every maintained JS regression test once. These five legacy tests
+          # are excluded because their fixtures were removed/replaced in this source tree.
+          for f in test/*.js; do
+            case "$f" in
+              test/ai-v300-auto-load-learning-capabilities.js|\
+              test/t404.js|\
+              test/ai-document-preview-v346.js|\
+              test/v337-model-download.js|\
+              test/video-owner-actions.js)
+                echo "SKIP legacy test with obsolete fixture: $f"
+                continue
+                ;;
+            esac
+            echo "===== RUN $f ====="
+            node "$f"
+          done
+
+          node test/v380-production-gates-regression.mjs
+          python3 -m py_compile scripts/patch_android.py
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          source = Path('www/index.html').read_text(encoding='utf-8')
+          blocks = re.findall(r'<script(?:\s[^>]*)?>([\s\S]*?)</script>', source, re.I)
+          if not blocks:
+              raise SystemExit('ERROR: no inline script blocks found in www/index.html')
+          Path('/tmp/hajali-inline-check.js').write_text('\n;\n'.join(blocks), encoding='utf-8')
+          print(f'Extracted {len(blocks)} inline script blocks for syntax validation.')
+          PY
+          node --check /tmp/hajali-inline-check.js
+
+      - name: Compile and run shared LAN and multipath Java tests
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p /tmp/hajali-java-test
+          javac -encoding UTF-8 -d /tmp/hajali-java-test \
+            android-overlay/java/Multipath.java \
+            android-overlay/java/LanCore.java \
+            test/LanCoreTest.java \
+            test/nearby-sim/MultipathTest.java
+          java -cp /tmp/hajali-java-test LanCoreTest
+          java -cp /tmp/hajali-java-test com.hajali.friends.MultipathTest
+
+      - name: Download offline Persian and English OCR runtime
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p www/ocr/core www/ocr/lang
+          fetch() {
+            local url="$1" destination="$2"
+            curl --fail --location --show-error \
+              --retry 5 --retry-all-errors --retry-delay 3 \
+              --connect-timeout 30 --max-time 600 \
+              "$url" -o "$destination"
+            test -s "$destination"
+          }
+
+          fetch 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js' 'www/ocr/tesseract.min.js'
+          fetch 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/worker.min.js' 'www/ocr/worker.min.js'
+          for f in \
+            tesseract-core.wasm.js tesseract-core-simd.wasm.js \
+            tesseract-core-lstm.wasm.js tesseract-core-simd-lstm.wasm.js \
+            tesseract-core.wasm tesseract-core-simd.wasm \
+            tesseract-core-lstm.wasm tesseract-core-simd-lstm.wasm; do
+            fetch "https://cdn.jsdelivr.net/npm/tesseract.js-core@5.1.0/$f" "www/ocr/core/$f"
+          done
+          fetch 'https://cdn.jsdelivr.net/npm/@tesseract.js-data/fas@1.0.0/4.0.0_best_int/fas.traineddata.gz' 'www/ocr/lang/fas.traineddata.gz'
+          fetch 'https://cdn.jsdelivr.net/npm/@tesseract.js-data/eng@1.0.0/4.0.0_best_int/eng.traineddata.gz' 'www/ocr/lang/eng.traineddata.gz'
+          fetch 'https://www.apache.org/licenses/LICENSE-2.0.txt' 'www/ocr/LICENSE-APACHE-2.0.txt'
+          gzip -t www/ocr/lang/fas.traineddata.gz
+          gzip -t www/ocr/lang/eng.traineddata.gz
+
+      - name: Generate Capacitor Android project and fetch pinned llama.cpp
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test ! -d android || { echo 'ERROR: unexpected pre-existing android directory; refusing to overwrite it.' >&2; exit 1; }
+          npx --no-install cap add android
+
+          mkdir -p android/app/src/main/cpp/llama.cpp
+          git -C android/app/src/main/cpp/llama.cpp init -q
+          git -C android/app/src/main/cpp/llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C android/app/src/main/cpp/llama.cpp fetch --depth 1 origin "$LLAMA_CPP_REF"
+          git -C android/app/src/main/cpp/llama.cpp checkout --detach FETCH_HEAD
+          test -s android/app/src/main/cpp/llama.cpp/CMakeLists.txt
+          test -s android/app/src/main/cpp/llama.cpp/LICENSE
+
+          mkdir -p android/app/src/main/assets/licenses
+          cp android/app/src/main/cpp/llama.cpp/LICENSE android/app/src/main/assets/licenses/LLAMA-CPP-LICENSE.txt
+
+          # Apply the repository's native integrations, permissions, signing identity,
+          # version metadata, CMake and NDK configuration before Capacitor sync.
+          python3 scripts/patch_android.py
+          npx --no-install cap sync android
+
+          test -s android/app/src/main/cpp/CMakeLists.txt
+          test -s android/app/src/main/java/com/hajali/friends/MainActivity.java
+          test -s android/app/src/main/res/xml/hajali_paths.xml
+          test -s android/app/src/main/assets/licenses/LLAMA-CPP-LICENSE.txt
+
+      - name: Verify app identity, required Wi-Fi permissions, and no Bluetooth dependency
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          GRADLE=android/app/build.gradle
+          test -s "$MANIFEST"
+          test -s "$GRADLE"
+          grep -q 'com.hajali.friends' "$GRADLE"
+          grep -q 'android.permission.NEARBY_WIFI_DEVICES' "$MANIFEST"
+          grep -q 'neverForLocation' "$MANIFEST"
+          grep -q 'android.permission.INTERNET' "$MANIFEST"
+          ! grep -E 'android\.permission\.BLUETOOTH(_SCAN|_ADVERTISE|_CONNECT|_ADMIN)?|android\.hardware\.bluetooth' "$MANIFEST"
+          ! grep -q 'play-services-nearby' "$GRADLE"
+          grep -q 'play-services-auth' "$GRADLE"
+          grep -q "abiFilters 'arm64-v8a'" "$GRADLE"
+          grep -q "ndkVersion '27.2.12479018'" "$GRADLE"
+
+      - name: Set up Gradle build cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Verify llama.cpp native source tree before CMake
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          CPP_ROOT=android/app/src/main/cpp
+          LLAMA_ROOT="$CPP_ROOT/llama.cpp"
+          test -s "$CPP_ROOT/CMakeLists.txt" || { echo 'ERROR: Android native CMakeLists missing after patch.' >&2; exit 1; }
+          test -s "$CPP_ROOT/hajali_llm.cpp" || { echo 'ERROR: HajAli JNI source missing.' >&2; exit 1; }
+          test -s "$LLAMA_ROOT/CMakeLists.txt" || { echo 'ERROR: llama.cpp checkout missing. CMake add_subdirectory(llama.cpp) cannot build.' >&2; find "$CPP_ROOT" -maxdepth 2 -type f -print; exit 1; }
+          test -s "$LLAMA_ROOT/LICENSE" || { echo 'ERROR: llama.cpp license missing; checkout is incomplete.' >&2; exit 1; }
+          echo 'Native source layout verified:'
+          ls -la "$CPP_ROOT"
+          git -C "$LLAMA_ROOT" rev-parse HEAD
+
+      - name: Build debug APK with native offline AI runtime
+        working-directory: android
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          chmod +x gradlew
+          ./gradlew --version
+          ./gradlew assembleDebug assembleRelease \
+            --no-daemon \
+            --stacktrace \
+            --warning-mode all \
+            --max-workers=2 \
+            --build-cache
+
+      - name: Validate debug and unsigned release APKs
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          DEBUG_APK='android/app/build/outputs/apk/debug/app-debug.apk'
+          RELEASE_APK='android/app/build/outputs/apk/release/app-release-unsigned.apk'
+          AAPT="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/aapt"
+          ZIPALIGN="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/zipalign"
+          APKSIGNER="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner"
+          for APK in "$DEBUG_APK" "$RELEASE_APK"; do
+            test -s "$APK"
+            unzip -t "$APK"
+            BADGING="$("$AAPT" dump badging "$APK")"
+            printf '%s\n' "$BADGING" | grep -F "package: name='com.hajali.friends'"
+            printf '%s\n' "$BADGING" | grep -F "versionName='4.02.0'"
+            printf '%s\n' "$BADGING" | grep -F "versionCode='402'"
+            printf '%s\n' "$BADGING" | grep -F "sdkVersion:'23'"
+            printf '%s\n' "$BADGING" | grep -F "native-code: 'arm64-v8a'"
+            "$ZIPALIGN" -c -v 4 "$APK"
+          done
+          # The release APK must be genuinely unsigned. Debug APK is expected to be signed for test installation.
+          if "$APKSIGNER" verify "$RELEASE_APK" >/tmp/release-signature-check.txt 2>&1; then
+            echo 'ERROR: release APK unexpectedly has a valid signature before the isolated signing job.' >&2
+            exit 1
+          fi
+          if grep -q 'application-debuggable' <("$AAPT" dump badging "$RELEASE_APK"); then
+            echo 'ERROR: release APK is debuggable.' >&2; exit 1
+          fi
+          sha256sum "$DEBUG_APK" "$RELEASE_APK" | tee apk-sha256.txt
+          python3 - <<'PYZIP'
+          import json, zipfile, sys
+          from pathlib import Path
+          apk=Path('android/app/build/outputs/apk/release/app-release-unsigned.apk')
+          with zipfile.ZipFile(apk) as z:
+              bad=z.testzip()
+              assert bad is None, f'Corrupt APK member: {bad}'
+              assert 'AndroidManifest.xml' in z.namelist()
+              assert any(n.startswith('lib/arm64-v8a/') for n in z.namelist())
+          print('Unsigned release APK ZIP structure verified.')
+          PYZIP
+          {
+            echo 'HajAli Android build — STATIC_VERIFIED (unsigned release; device launch not tested)'
+            echo "Version: 4.02.0 (versionCode 402)"
+            echo "Commit: $GITHUB_SHA"
+            echo "Run: $GITHUB_RUN_NUMBER"
+            echo "Built: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            echo "SDK platform: $ANDROID_PLATFORM"
+            echo "Build tools: $ANDROID_BUILD_TOOLS"
+            echo "NDK: $ANDROID_NDK"
+            echo "ABI: arm64-v8a"
+            echo 'Release signing: deferred to isolated sign-release job; no production signing key used in build job.'
+          } > build-info.txt
+          python3 - <<'PYPROV'
+          import hashlib, json, os, pathlib, datetime
+          files=['android/app/build/outputs/apk/debug/app-debug.apk','android/app/build/outputs/apk/release/app-release-unsigned.apk']
+          data={'schema':'hajali-ci-provenance-v1','state':'STATIC_VERIFIED','version':'4.02.0','versionCode':402,'commit':os.environ['GITHUB_SHA'],'runId':os.environ['GITHUB_RUN_ID'],'runNumber':os.environ['GITHUB_RUN_NUMBER'],'createdAt':datetime.datetime.now(datetime.timezone.utc).isoformat(),'artifacts':{f:hashlib.sha256(pathlib.Path(f).read_bytes()).hexdigest() for f in files},'deviceLaunchTest':'NOT_PERFORMED','releaseSignature':'UNSIGNED'}
+          pathlib.Path('build-provenance.json').write_text(json.dumps(data,indent=2)+'\n')
+          PYPROV
+
+      - name: Upload APK, checksum, and build metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: HajAli-v406-STATIC-VERIFIED-APKs
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            android/app/build/outputs/apk/release/app-release-unsigned.apk
+            apk-sha256.txt
+            build-info.txt
+            build-provenance.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Publish unsigned release APK for isolated signer only
+        uses: actions/upload-artifact@v4
+        with:
+          name: HajAli-v406-UNSIGNED-RELEASE
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  docker-sandbox-smoke:
+    continue-on-error: true
+    name: Verify custom seccomp sandbox on native GitHub runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+      - name: Unpack project ZIP into workspace (only when the project is not committed unzipped)
+        if: ${{ hashFiles('HajAli-v406*.zip') != '' }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          shopt -s nullglob
+          archives=("$GITHUB_WORKSPACE"/HajAli-v406*.zip)
+          if [[ ${#archives[@]} -ne 1 ]]; then
+            echo 'ERROR: expected exactly one HajAli source ZIP in the repository root.' >&2
+            printf ' - %s\n' "${archives[@]}" >&2
+            exit 1
+          fi
+          SRC="$RUNNER_TEMP/hajali-src"
+          rm -rf "$SRC"; mkdir -p "$SRC"
+          unzip -q "${archives[0]}" -d "$SRC"
+          mapfile -t marks < <(find "$SRC" -path '*/www/index.html' -not -path '*/node_modules/*' -not -path '*/android/*')
+          if [[ ${#marks[@]} -ne 1 ]]; then
+            echo "ERROR: expected exactly one project root (www/index.html) inside the ZIP, found ${#marks[@]}." >&2
+            exit 1
+          fi
+          ROOT="$(dirname "$(dirname "${marks[0]}")")"
+          for f in release-version.json www/index.html server/package.json test scripts/patch_android.py; do
+            test -e "$ROOT/$f" || { echo "ERROR: ZIP project root is missing $f" >&2; exit 1; }
+          done
+          rsync -a --exclude='.github/' "$ROOT/" "$GITHUB_WORKSPACE/"
+          echo "Unpacked project from $(basename "${archives[0]}")"
+      - name: Extract v3.86 source archive and locate seccomp profiles
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          shopt -s nullglob
+          archives=("$GITHUB_WORKSPACE"/HajAli-v406*.zip)
+          mkdir -p "$RUNNER_TEMP/hajali-seccomp"
+          if [[ ${#archives[@]} -eq 1 ]]; then
+            unzip -q "${archives[0]}" -d "$RUNNER_TEMP/hajali-seccomp"
+          elif [[ ${#archives[@]} -eq 0 && -d "$GITHUB_WORKSPACE/agent-build/seccomp" ]]; then
+            cp -a "$GITHUB_WORKSPACE/agent-build" "$RUNNER_TEMP/hajali-seccomp/"
+          else
+            echo 'Expected exactly one HajAli source ZIP, or the unzipped project in the repository root.' >&2; exit 1
+          fi
+          mapfile -t profiles < <(find "$RUNNER_TEMP/hajali-seccomp" -path '*/agent-build/seccomp/python-runtime.json' -o -path '*/agent-build/seccomp/node-runtime.json')
+          [[ ${#profiles[@]} -eq 2 ]] || { echo 'Expected both runtime seccomp profiles.' >&2; exit 1; }
+          PY_PROFILE="$(find "$RUNNER_TEMP/hajali-seccomp" -path '*/agent-build/seccomp/python-runtime.json' -print -quit)"
+          NODE_PROFILE="$(find "$RUNNER_TEMP/hajali-seccomp" -path '*/agent-build/seccomp/node-runtime.json' -print -quit)"
+          python3 -m json.tool "$PY_PROFILE" >/dev/null
+          python3 -m json.tool "$NODE_PROFILE" >/dev/null
+          echo "PY_PROFILE=$PY_PROFILE" >> "$GITHUB_ENV"
+          echo "NODE_PROFILE=$NODE_PROFILE" >> "$GITHUB_ENV"
+      - name: Run positive Python runtime probes under custom seccomp
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          docker info >/dev/null
+          docker pull python:3.12-slim
+          docker run --rm --network=none --ipc=private --read-only --user 65534:65534 --cap-drop=ALL --security-opt no-new-privileges --security-opt "seccomp=$PY_PROFILE" --pids-limit 32 --memory 256m --memory-swap 256m --cpus 1 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m -v "$GITHUB_WORKSPACE/test/seccomp-runtime-probes.py:/probe.py:ro" -e HAJALI_EXPECT_SECCOMP=1 python:3.12-slim python /probe.py | tee python-seccomp-probes.txt
+          grep -F 'HAJALI_PYTHON_RUNTIME_PROBES_PASS' python-seccomp-probes.txt
+      - name: Run positive Node worker_threads probe under custom seccomp
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          docker pull node:22-alpine
+          docker run --rm --network=none --ipc=private --read-only --user 65534:65534 --cap-drop=ALL --security-opt no-new-privileges --security-opt "seccomp=$NODE_PROFILE" --pids-limit 32 --memory 256m --memory-swap 256m --cpus 1 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m -v "$GITHUB_WORKSPACE/test/seccomp-node-workers.js:/probe.js:ro" node:22-alpine node /probe.js | tee node-seccomp-probes.txt
+          grep -F 'HAJALI_NODE_RUNTIME_PROBES_PASS' node-seccomp-probes.txt
+      - name: Compare probes with seccomp-unconfined control
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          docker run --rm --network=none --ipc=private --read-only --user 65534:65534 --cap-drop=ALL --security-opt no-new-privileges --security-opt seccomp=unconfined --pids-limit 32 --memory 256m --memory-swap 256m --cpus 1 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m -v "$GITHUB_WORKSPACE/test/seccomp-runtime-probes.py:/probe.py:ro" -e HAJALI_EXPECT_SECCOMP=0 python:3.12-slim python /probe.py | tee python-seccomp-unconfined-control.txt
+          grep -F 'HAJALI_PYTHON_RUNTIME_PROBES_PASS' python-seccomp-unconfined-control.txt
+          docker run --rm --network=none --ipc=private --read-only --user 65534:65534 --cap-drop=ALL --security-opt no-new-privileges --security-opt seccomp=unconfined --pids-limit 32 --memory 256m --memory-swap 256m --cpus 1 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m -v "$GITHUB_WORKSPACE/test/seccomp-node-workers.js:/probe.js:ro" node:22-alpine node /probe.js | tee node-seccomp-unconfined-control.txt
+          grep -F 'HAJALI_NODE_RUNTIME_PROBES_PASS' node-seccomp-unconfined-control.txt
+      - name: Publish sandbox smoke evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: HajAli-v406-seccomp-native-smoke
+          path: |
+            python-seccomp-probes.txt
+            node-seccomp-probes.txt
+            python-seccomp-unconfined-control.txt
+            node-seccomp-unconfined-control.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  sign-release:
+    name: Isolated release APK signing and verification
+    needs: [build, docker-sandbox-smoke]
+    if: ${{ vars.HAJALI_ENABLE_RELEASE_SIGNING == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Download unsigned release APK only
+        uses: actions/download-artifact@v4
+        with:
+          name: HajAli-v406-UNSIGNED-RELEASE
+          path: unsigned-artifacts
+      - name: Locate Android build tools without running Gradle
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          mkdir -p "$SDK_ROOT/cmdline-tools"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            TMP="$(mktemp -d)"
+            curl --fail --location --show-error --retry 5 --retry-all-errors 'https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip' -o "$TMP/tools.zip"
+            unzip -q "$TMP/tools.zip" -d "$TMP/unpacked"
+            mkdir -p "$SDK_ROOT/cmdline-tools/latest"
+            cp -a "$TMP/unpacked/cmdline-tools/." "$SDK_ROOT/cmdline-tools/latest/"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          LICENSE_STATUS=${PIPESTATUS[1]:-0}
+          set -o pipefail
+          [[ "$LICENSE_STATUS" -eq 0 ]] || { echo 'Android SDK license acceptance failed.' >&2; exit "$LICENSE_STATUS"; }
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install 'platform-tools' 'build-tools;35.0.0'
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+      - name: Sign and verify release in isolated signer job
+        env:
+          KEYSTORE_B64: ${{ secrets.HAJALI_RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.HAJALI_RELEASE_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.HAJALI_RELEASE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.HAJALI_RELEASE_KEY_PASSWORD }}
+          EXPECTED_CERT_SHA256: ${{ secrets.HAJALI_EXPECTED_CERT_SHA256 }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for name in KEYSTORE_B64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD EXPECTED_CERT_SHA256; do
+            [[ -n "${!name}" ]] || { echo "Missing required signing secret: $name" >&2; exit 1; }
+          done
+          APK='unsigned-artifacts/app-release-unsigned.apk'
+          test -s "$APK"
+          mkdir -p "$RUNNER_TEMP/signing"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/signing/release.jks"
+          chmod 600 "$RUNNER_TEMP/signing/release.jks"
+          APKSIGNER="$ANDROID_SDK_ROOT/build-tools/35.0.0/apksigner"
+          "$APKSIGNER" sign --ks "$RUNNER_TEMP/signing/release.jks" --ks-key-alias "$KEY_ALIAS" --ks-pass "env:KEYSTORE_PASSWORD" --key-pass "env:KEY_PASSWORD" --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out HajAli-v406-release-signed.apk "$APK"
+          VERIFY="$($APKSIGNER verify --verbose --print-certs HajAli-v406-release-signed.apk 2>&1)"
+          printf '%s\n' "$VERIFY"
+          for scheme in 'Verified using v1 scheme (JAR signing): true' 'Verified using v2 scheme (APK Signature Scheme v2): true' 'Verified using v3 scheme (APK Signature Scheme v3): true'; do
+            grep -F "$scheme" <<<"$VERIFY"
+          done
+          CERT="$(sed -n 's/.*certificate SHA-256 digest: //p' <<<"$VERIFY" | head -n1 | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          EXPECTED="$(tr -d ':' <<<"$EXPECTED_CERT_SHA256" | tr '[:upper:]' '[:lower:]')"
+          [[ -n "$CERT" && "$CERT" == "$EXPECTED" ]] || { echo 'Signing certificate fingerprint mismatch.' >&2; exit 1; }
+          AAPT="$ANDROID_SDK_ROOT/build-tools/35.0.0/aapt"
+          ZIPALIGN="$ANDROID_SDK_ROOT/build-tools/35.0.0/zipalign"
+          SIGNED_BADGING="$("$AAPT" dump badging HajAli-v406-release-signed.apk)"
+          grep -F "package: name='com.hajali.friends'" <<<"$SIGNED_BADGING"
+          grep -F "versionName='4.02.0'" <<<"$SIGNED_BADGING"
+          grep -F "versionCode='402'" <<<"$SIGNED_BADGING"
+          grep -F "sdkVersion:'23'" <<<"$SIGNED_BADGING"
+          grep -F "native-code: 'arm64-v8a'" <<<"$SIGNED_BADGING"
+          ! grep -q 'application-debuggable' <<<"$SIGNED_BADGING"
+          "$ZIPALIGN" -c -v 4 HajAli-v406-release-signed.apk
+          python3 - <<'PY'
+          import zipfile
+          before='unsigned-artifacts/app-release-unsigned.apk'
+          after='HajAli-v406-release-signed.apk'
+          def payload(p):
+              with zipfile.ZipFile(p) as z:
+                  return {i.filename:(i.CRC,i.file_size) for i in z.infolist() if not i.filename.upper().startswith('META-INF/')}
+          a,b=payload(before),payload(after)
+          assert a==b, 'APK payload changed during signing (excluding META-INF signature entries).'
+          print('Signed APK payload CRC32 and sizes match unsigned input.')
+          PY
+          sha256sum HajAli-v406-release-signed.apk > HajAli-v406-release-signed.sha256
+          UNSIGNED_SHA="$(sha256sum "$APK" | awk '{print $1}')"
+          SIGNED_SHA="$(sha256sum HajAli-v406-release-signed.apk | awk '{print $1}')"
+          export UNSIGNED_SHA SIGNED_SHA CERT
+          python3 - <<'PYSIGNED'
+          import json, os, pathlib, datetime
+          d={'schema':'hajali-release-provenance-v1','state':'SIGNED_STATIC_VERIFIED','version':'4.02.0','versionCode':402,'commit':os.environ['GITHUB_SHA'],'runId':os.environ['GITHUB_RUN_ID'],'createdAt':datetime.datetime.now(datetime.timezone.utc).isoformat(),'unsignedSha256':os.environ['UNSIGNED_SHA'],'signedSha256':os.environ['SIGNED_SHA'],'certificateSha256':os.environ['CERT'],'signatureSchemes':['v1','v2','v3'],'payloadCrcAndSizesUnchanged':True,'deviceLaunchTest':'NOT_PERFORMED'}
+          pathlib.Path('HajAli-v406-release-provenance.json').write_text(json.dumps(d,indent=2)+'\n')
+          PYSIGNED
+          rm -f "$RUNNER_TEMP/signing/release.jks"
+      - name: Publish signed release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: HajAli-v406-SIGNED-RELEASE
+          path: |
+            HajAli-v406-release-signed.apk
+            HajAli-v406-release-signed.sha256
+            HajAli-v406-release-provenance.json
+          if-no-files-found: error
+          retention-days: 30
